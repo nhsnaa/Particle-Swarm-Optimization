@@ -39,8 +39,8 @@ min_c, max_c = st.sidebar.slider(
 )
 
 st.sidebar.header("2. PSO Hyperparameters")
-n_particles = st.sidebar.slider("Swarm Size (Particles)", min_value=10, max_value=150, value=50, step=10)
-n_iters = st.sidebar.slider("Iterations (Generations)", min_value=50, max_value=500, value=200, step=25)
+n_particles = st.sidebar.slider("Swarm Size (Particles)", min_value=10, max_value=150, value=40, step=10)
+n_iters = st.sidebar.slider("Iterations (Generations)", min_value=50, max_value=500, value=100, step=25)
 w = st.sidebar.slider("Inertia Weight (w)", min_value=0.1, max_value=1.0, value=0.72, step=0.02)
 c1 = st.sidebar.slider("Cognitive Weight (c1)", min_value=0.5, max_value=2.5, value=1.49, step=0.05)
 c2 = st.sidebar.slider("Social Weight (c2)", min_value=0.5, max_value=2.5, value=1.49, step=0.05)
