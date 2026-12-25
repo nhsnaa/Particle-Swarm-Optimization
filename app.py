@@ -5,21 +5,21 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from pso_baseline import calculate_delay, get_intersection_data, load_traffic_data, run_pso
-
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
-st.set_page_config(
-    page_title="Traffic Signal PSO Optimizer",
-    page_icon="🚦",
-    layout="wide",
+from pso_baseline import (
+    calculate_delay,
+    evaluate_intersection,
+    get_intersection_data,
+    load_traffic_data,
+    run_mopso,
+    run_pso,
 )
 
-st.title("🚦 Evolutionary Traffic Signal Optimization (PSO)")
+st.set_page_config(page_title="Traffic Signal PSO Optimizer", page_icon="🚦", layout="wide")
+
+st.title("🚦 Evolutionary Traffic Signal Optimization (PSO & MOPSO)")
 st.markdown(
-    "Optimizing 4-phase green signal timings on the **Dhahran Intersection Dataset** "
-    "to minimize average vehicle delay ($d$)."
+    "Unified Team Baseline: **Junction 1 (2 lanes)** & **Junction 2 (3 lanes)** @ 1,800 veh/h/lane | "
+    "**8–45s green** | **60–180s cycle** | **5s lost time/phase**."
 )
 
 df = load_traffic_data("dhahran_traffic_signal_data.csv")
@@ -27,51 +27,42 @@ df = load_traffic_data("dhahran_traffic_signal_data.csv")
 # ==========================================
 # SIDEBAR: CONSTRAINTS & PSO PARAMETERS
 # ==========================================
-st.sidebar.header("1. Intersection & Constraints")
-intersection_id = st.sidebar.selectbox("Select Intersection", options=[1, 2], index=0)
+st.sidebar.header("1. Junction & Team Constraints")
+intersection_id = st.sidebar.selectbox("Select Junction", options=[1, 2], index=0)
+lanes_info = "2 lanes/approach (3,600 veh/h)" if intersection_id == 1 else "3 lanes/approach (5,400 veh/h)"
+st.sidebar.info(f"Junction {intersection_id}: {lanes_info}")
 
-st.sidebar.caption("Team Baseline: Min=8s, Max=45s, Cycle=60–180s")
 min_g = st.sidebar.slider("Minimum Green Time (s)", min_value=5, max_value=20, value=8)
 max_g = st.sidebar.slider("Maximum Green Time (s)", min_value=30, max_value=90, value=45)
-min_c, max_c = st.sidebar.slider(
-    "Allowed Cycle Length Range (s)", min_value=40, max_value=240, value=(60, 180)
-)
+min_c, max_c = st.sidebar.slider("Cycle Length Range (s)", min_value=40, max_value=240, value=(60, 180))
 
-st.sidebar.header("2. PSO Hyperparameters")
+st.sidebar.header("2. Single-Obj PSO (4,000 Evals)")
 n_particles = st.sidebar.slider("Swarm Size (Particles)", min_value=10, max_value=150, value=40, step=10)
-n_iters = st.sidebar.slider("Iterations (Generations)", min_value=50, max_value=500, value=100, step=25)
+n_iters = st.sidebar.slider("Iterations", min_value=50, max_value=500, value=100, step=25)
 w = st.sidebar.slider("Inertia Weight (w)", min_value=0.1, max_value=1.0, value=0.72, step=0.02)
 c1 = st.sidebar.slider("Cognitive Weight (c1)", min_value=0.5, max_value=2.5, value=1.49, step=0.05)
 c2 = st.sidebar.slider("Social Weight (c2)", min_value=0.5, max_value=2.5, value=1.49, step=0.05)
 
-# Fetch intersection flows & existing field timings
+# Fetch data & compute baseline
 q, s, curr_g, curr_L = get_intersection_data(df, intersection_id)
-curr_delay = calculate_delay(curr_g, q, s, L=curr_L, min_c=40.0, max_c=300.0)
+_, _, curr_delay, curr_worst = evaluate_intersection(curr_g, q, s, L=curr_L, min_c=40.0, max_c=300.0)
 curr_cycle = np.sum(curr_g) + curr_L
 
 # Run Single-Objective PSO
 best_g, best_delay, curve, runtime = run_pso(
-    q,
-    s,
-    n_particles=n_particles,
-    n_iters=n_iters,
-    min_g=float(min_g),
-    max_g=float(max_g),
-    min_c=float(min_c),
-    max_c=float(max_c),
-    w=w,
-    c1=c1,
-    c2=c2,
+    q, s, n_particles=n_particles, n_iters=n_iters,
+    min_g=float(min_g), max_g=float(max_g),
+    min_c=float(min_c), max_c=float(max_c),
+    w=w, c1=c1, c2=c2,
 )
+_, _, opt_avg_delay, opt_worst_delay = evaluate_intersection(best_g, q, s, min_c=float(min_c), max_c=float(max_c))
 opt_cycle = np.sum(best_g) + 20.0
-reduction_pct = ((curr_delay - best_delay) / curr_delay) * 100.0
+reduction_pct = ((curr_delay - opt_avg_delay) / curr_delay) * 100.0
 
 # ==========================================
-# HELPER: INTERSECTION SIMULATION FIGURE
+# SIMULATION HELPER
 # ==========================================
 def build_intersection_figure(t_sec, green_times, q_rates, s_rates, title_text):
-    """Draws a 4-way intersection at second t_sec showing signal colors & vehicle queues."""
-    # Phase timeline: each phase has green_times[i] + 3s yellow + 2s all-red
     phase_starts = []
     curr_t = 0.0
     for g_dur in green_times:
@@ -80,121 +71,95 @@ def build_intersection_figure(t_sec, green_times, q_rates, s_rates, title_text):
     total_c = curr_t
     t_mod = t_sec % total_c
 
-    colors = []
-    states = []
-    queues = []
+    colors, states, queues = [], [], []
     for i in range(4):
-        g_start, g_end, y_end, r_end = phase_starts[i]
+        g_start, g_end, y_end, _ = phase_starts[i]
         if g_start <= t_mod < g_end:
-            colors.append("#22c55e")  # Green
+            colors.append("#22c55e")
             states.append("GREEN")
-            # Queue drains during green
             red_dur = total_c - green_times[i]
             elapsed_g = t_mod - g_start
             max_q = q_rates[i] * red_dur
             drain_rate = max(s_rates[i] - q_rates[i], 0.1)
             q_now = max(0.0, max_q - drain_rate * elapsed_g)
         elif g_end <= t_mod < y_end:
-            colors.append("#eab308")  # Yellow
+            colors.append("#eab308")
             states.append("YELLOW")
             q_now = q_rates[i] * (t_mod - g_end)
         else:
-            colors.append("#ef4444")  # Red
+            colors.append("#ef4444")
             states.append("RED")
             time_since_green = (t_mod - g_end) if t_mod >= g_end else (total_c - g_end + t_mod)
             q_now = q_rates[i] * time_since_green
         queues.append(round(q_now, 1))
 
     fig = go.Figure()
-
-    # Draw Asphalt Roads (Cross shape)
     fig.add_shape(type="rect", x0=-1.5, y0=-6, x1=1.5, y1=6, fillcolor="#334155", line_width=0)
     fig.add_shape(type="rect", x0=-6, y0=-1.5, x1=6, y1=1.5, fillcolor="#334155", line_width=0)
-    # Dashed lane dividers
-    fig.add_shape(type="line", x0=0, y0=-6, x1=0, y1=-1.5, line=dict(color="white", width=2, dash="dash"))
-    fig.add_shape(type="line", x0=0, y0=1.5, x1=0, y1=6, line=dict(color="white", width=2, dash="dash"))
-    fig.add_shape(type="line", x0=-6, y0=0, x1=-1.5, y1=0, line=dict(color="white", width=2, dash="dash"))
-    fig.add_shape(type="line", x0=1.5, y0=0, x1=6, y1=0, line=dict(color="white", width=2, dash="dash"))
+    for line_args in [
+        dict(x0=0, y0=-6, x1=0, y1=-1.5), dict(x0=0, y0=1.5, x1=0, y1=6),
+        dict(x0=-6, y0=0, x1=-1.5, y1=0), dict(x0=1.5, y0=0, x1=6, y1=0),
+    ]:
+        fig.add_shape(type="line", **line_args, line=dict(color="white", width=2, dash="dash"))
 
-    # Approach coordinates: [NB (bottom coming up), SB (top coming down), WB (right coming left), EB (left coming right)]
     light_coords = [(-0.75, -1.9), (0.75, 1.9), (1.9, -0.75), (-1.9, 0.75)]
     label_coords = [(-0.75, -4.5), (0.75, 4.5), (4.5, -0.75), (-4.5, 0.75)]
     names = ["NB", "SB", "WB", "EB"]
 
-    # Draw Traffic Signal Bulbs & Queue Labels
     for i in range(4):
         lx, ly = light_coords[i]
         tx, ty = label_coords[i]
         fig.add_trace(go.Scatter(
-            x=[lx], y=[ly],
-            mode="markers+text",
+            x=[lx], y=[ly], mode="markers+text",
             marker=dict(size=26, color=colors[i], line=dict(color="white", width=2)),
-            text=[names[i]],
-            textposition="middle center",
-            textfont=dict(color="white", size=10, family="Arial Black"),
-            showlegend=False,
+            text=[names[i]], textposition="middle center",
+            textfont=dict(color="white", size=10, family="Arial Black"), showlegend=False,
         ))
         fig.add_annotation(
             x=tx, y=ty,
             text=f"<b>{names[i]} ({states[i]})</b><br>Queue: {queues[i]:.0f} cars<br>Green: {green_times[i]:.1f}s",
-            showarrow=False,
-            font=dict(color="white", size=11),
-            bgcolor="rgba(15, 23, 42, 0.8)",
-            bordercolor=colors[i],
-            borderwidth=2,
-            borderpad=4,
+            showarrow=False, font=dict(color="white", size=11),
+            bgcolor="rgba(15, 23, 42, 0.8)", bordercolor=colors[i], borderwidth=2, borderpad=4,
         )
 
-    # Draw Waiting Cars as dots along each approach
     for i in range(4):
         n_dots = min(int(queues[i]), 18)
         if n_dots > 0:
             offsets = np.linspace(2.3, 5.5, n_dots)
-            if i == 0:    # NB (bottom)
+            if i == 0:
                 cx, cy = np.full(n_dots, -0.75), -offsets
-            elif i == 1:  # SB (top)
+            elif i == 1:
                 cx, cy = np.full(n_dots, 0.75), offsets
-            elif i == 2:  # WB (right)
+            elif i == 2:
                 cx, cy = offsets, np.full(n_dots, -0.75)
-            else:         # EB (left)
+            else:
                 cx, cy = -offsets, np.full(n_dots, 0.75)
-
             fig.add_trace(go.Scatter(
-                x=cx, y=cy,
-                mode="markers",
-                marker=dict(size=9, color="#38bdf8", symbol="square"),
-                showlegend=False,
+                x=cx, y=cy, mode="markers",
+                marker=dict(size=9, color="#38bdf8", symbol="square"), showlegend=False,
             ))
 
     fig.update_layout(
         title=f"{title_text} — Time: {t_mod:.0f}s / {total_c:.0f}s",
         xaxis=dict(range=[-6, 6], visible=False),
         yaxis=dict(range=[-6, 6], visible=False, scaleanchor="x"),
-        height=440,
-        margin=dict(l=10, r=10, t=45, b=10),
-        plot_bgcolor="#1e293b",
+        height=440, margin=dict(l=10, r=10, t=45, b=10), plot_bgcolor="#1e293b",
     )
     return fig
 
 # ==========================================
-# DASHBOARD TABS (RUBRIC ALIGNED)
+# DASHBOARD TABS
 # ==========================================
 tab_sim, tab1, tab2, tab3, tab4 = st.tabs([
-    "🚦 Live Intersection Simulation",
-    "📊 Optimization Results",
-    "📈 Performance & Convergence",
-    "⚖️ Multi-Objective Trade-Off (Step 4)",
+    "🚦 Live Simulation",
+    "📊 Single-Objective Results",
+    "📈 30-Run Benchmark & Convergence",
+    "⚖️ Multi-Objective (12,000 Evals)",
     "📁 Raw Dataset",
 ])
 
-# --- TAB 0: LIVE 4-WAY INTERSECTION SIMULATION ---
 with tab_sim:
     st.subheader("Side-by-Side Traffic Signal & Queue Simulation")
-    st.markdown(
-        "Compare how vehicle queues build up and clear under the **Existing Field Timing** "
-        "versus your **PSO Optimized Timing** across a full signal cycle."
-    )
-
     sim_col1, sim_col2 = st.columns([3, 1])
     max_sim_time = int(max(curr_cycle, opt_cycle))
     with sim_col1:
@@ -204,165 +169,131 @@ with tab_sim:
         play_btn = st.button("▶️ Auto-Play 1 Full Cycle")
 
     left_chart, right_chart = st.columns(2)
-    left_placeholder = left_chart.empty()
-    right_placeholder = right_chart.empty()
+    left_ph, right_ph = left_chart.empty(), right_chart.empty()
 
     if play_btn:
         for t_step in range(0, max_sim_time + 1, 3):
-            left_placeholder.plotly_chart(
-                build_intersection_figure(t_step, curr_g, q, s, f"Existing Timing ({curr_delay:.1f}s delay)"),
+            left_ph.plotly_chart(
+                build_intersection_figure(t_step, curr_g, q, s, f"Existing ({curr_delay:.1f}s avg delay)"),
                 use_container_width=True,
             )
-            right_placeholder.plotly_chart(
-                build_intersection_figure(t_step, best_g, q, s, f"PSO Optimized ({best_delay:.1f}s delay)"),
+            right_ph.plotly_chart(
+                build_intersection_figure(t_step, best_g, q, s, f"PSO Optimized ({opt_avg_delay:.1f}s avg delay)"),
                 use_container_width=True,
             )
             time.sleep(0.15)
     else:
-        left_placeholder.plotly_chart(
-            build_intersection_figure(sim_time, curr_g, q, s, f"Existing Timing ({curr_delay:.1f}s delay)"),
+        left_ph.plotly_chart(
+            build_intersection_figure(sim_time, curr_g, q, s, f"Existing ({curr_delay:.1f}s avg delay)"),
             use_container_width=True,
         )
-        right_placeholder.plotly_chart(
-            build_intersection_figure(sim_time, best_g, q, s, f"PSO Optimized ({best_delay:.1f}s delay)"),
+        right_ph.plotly_chart(
+            build_intersection_figure(sim_time, best_g, q, s, f"PSO Optimized ({opt_avg_delay:.1f}s avg delay)"),
             use_container_width=True,
         )
 
-# --- TAB 1: SINGLE-OBJECTIVE RESULTS ---
 with tab1:
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Existing Field Delay", f"{curr_delay:.2f} s/veh", f"Cycle: {curr_cycle:.0f}s", delta_color="off")
-    col2.metric("PSO Optimized Delay", f"{best_delay:.2f} s/veh", f"-{reduction_pct:.1f}% delay")
-    col3.metric("Optimized Cycle Length", f"{opt_cycle:.1f} s", f"Bounds: {min_c}–{max_c}s", delta_color="off")
-    col4.metric("Execution Time", f"{runtime:.4f} s", f"{n_particles} particles × {n_iters} iters", delta_color="off")
+    col1.metric("Existing Avg Delay", f"{curr_delay:.2f} s/veh", f"Worst: {curr_worst:.1f}s", delta_color="off")
+    col2.metric("PSO Avg Delay", f"{opt_avg_delay:.2f} s/veh", f"-{reduction_pct:.1f}% delay")
+    col3.metric("PSO Worst Approach", f"{opt_worst_delay:.2f} s/veh", f"Cycle: {opt_cycle:.1f}s", delta_color="off")
+    col4.metric("Runtime", f"{runtime:.4f} s", f"{n_particles * n_iters:,} evals", delta_color="off")
 
-    st.subheader("Green Light Split Comparison (Seconds per Phase)")
     phases = ["North Bound (NB)", "South Bound (SB)", "West Bound (WB)", "East Bound (EB)"]
     comp_df = pd.DataFrame({
         "Approach": phases * 2,
         "Green Time (s)": np.concatenate([curr_g, np.round(best_g, 2)]),
         "Plan": ["Existing Field Timing"] * 4 + ["PSO Optimized Timing"] * 4,
     })
-
     fig_bar = px.bar(
-        comp_df,
-        x="Approach",
-        y="Green Time (s)",
-        color="Plan",
-        barmode="group",
-        text_auto=True,
-        color_discrete_sequence=["#94a3b8", "#10b981"],
+        comp_df, x="Approach", y="Green Time (s)", color="Plan", barmode="group",
+        text_auto=True, color_discrete_sequence=["#94a3b8", "#10b981"],
     )
-    fig_bar.update_layout(yaxis_title="Green Duration (seconds)", xaxis_title="")
     st.plotly_chart(fig_bar, use_container_width=True)
 
-# --- TAB 2: CONVERGENCE & PERFORMANCE ANALYSIS ---
 with tab2:
-    st.subheader("PSO Convergence Curve")
-    conv_df = pd.DataFrame({
-        "Iteration": np.arange(1, len(curve) + 1),
-        "Best Average Delay (s/veh)": curve,
-    })
-    fig_conv = px.line(
-        conv_df,
-        x="Iteration",
-        y="Best Average Delay (s/veh)",
-        markers=False,
-        color_discrete_sequence=["#2563eb"],
-    )
-    fig_conv.update_layout(yaxis_title="Fitness: Average Delay (s/veh)")
-    st.plotly_chart(fig_conv, use_container_width=True)
+    st.subheader("Single-Objective Convergence Curve (4,000 Evaluations)")
+    conv_df = pd.DataFrame({"Iteration": np.arange(1, len(curve) + 1), "Best Average Delay (s/veh)": curve})
+    st.plotly_chart(px.line(conv_df, x="Iteration", y="Best Average Delay (s/veh)"), use_container_width=True)
 
-    if st.button("Run 10-Trial Stability & Accuracy Benchmark"):
-        results_list = []
-        times_list = []
-        for seed in range(10):
-            _, d_val, _, t_val = run_pso(
+    st.subheader("Official Team Benchmark: 30 Independent Runs")
+    if st.button("Run 30-Trial Statistical Benchmark (Single-Objective)"):
+        delays_30, worst_30, times_30 = [], [], []
+        for seed in range(30):
+            bg, _, _, t_val = run_pso(
                 q, s, n_particles=n_particles, n_iters=n_iters,
                 min_g=float(min_g), max_g=float(max_g),
                 min_c=float(min_c), max_c=float(max_c),
-                w=w, c1=c1, c2=c2, seed=seed
+                w=w, c1=c1, c2=c2, seed=seed,
             )
-            results_list.append(d_val)
-            times_list.append(t_val)
+            _, _, r_avg, r_worst = evaluate_intersection(bg, q, s, min_c=float(min_c), max_c=float(max_c))
+            delays_30.append(r_avg)
+            worst_30.append(r_worst)
+            times_30.append(t_val)
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Best Delay (10 Runs)", f"{np.min(results_list):.2f} s/veh")
-        m2.metric("Mean Delay", f"{np.mean(results_list):.2f} s/veh")
-        m3.metric("Std Deviation", f"{np.std(results_list):.4f}")
-        m4.metric("Avg Runtime", f"{np.mean(times_list):.4f} s")
+        m1.metric("Best Avg Delay (30 Runs)", f"{np.min(delays_30):.2f} s/veh")
+        m2.metric("Mean ± Std Delay", f"{np.mean(delays_30):.2f} ± {np.std(delays_30):.3f}")
+        m3.metric("Mean Worst Approach", f"{np.mean(worst_30):.2f} s/veh")
+        m4.metric("Mean Runtime / Run", f"{np.mean(times_30):.4f} s")
 
-# --- TAB 3: MULTI-OBJECTIVE EXTENSION (DELAY VS. STOPS/EMISSIONS) ---
 with tab3:
-    st.subheader("Extended Analysis: Average Delay vs. Total Vehicle Stops (Pareto Front)")
+    st.subheader("Multi-Objective PSO (MOPSO): Average Delay vs. Worst Approach Delay")
     st.markdown(
-        "Balancing **Objective 1 (Minimize Average Delay)** against "
-        "**Objective 2 (Minimize Total Vehicle Stops / Idle Emissions)** across varying trade-off weights."
+        "Standardized to **12,000 evaluations per run** (`60 particles × 200 iterations`), "
+        "simultaneously minimizing **Average Intersection Delay** and the **Worst Approach's Delay**."
     )
 
-    def calculate_stops(g, q, s, L=20.0):
-        C = np.sum(g) + L
-        total_stops = 0.0
-        for i in range(4):
-            lam = g[i] / C
-            cap = s[i] * lam
-            x = min(q[i] / cap, 0.98)
-            h_i = 0.9 * ((1.0 - lam) / (1.0 - (x * lam))) * (q[i] * 3600.0)
-            total_stops += h_i
-        return total_stops
+    col_mo1, col_mo2 = st.columns(2)
+    with col_mo1:
+        run_mo_btn = st.button("Run Single MOPSO (12,000 Evals) & Plot Pareto Front")
+    with col_mo2:
+        run_mo30_btn = st.button("Run 30-Trial MOPSO Statistical Benchmark")
 
-    if st.button("Generate Pareto Trade-Off Curve"):
-        weights = np.linspace(0.0, 1.0, 15)
-        pareto_points = []
-
-        for alpha in weights:
-            np.random.seed(42)
-            pos = np.random.uniform(min_g, max_g, size=(n_particles, 4))
-            vel = np.random.uniform(-4.0, 4.0, size=(n_particles, 4))
-            pbest_pos = pos.copy()
-
-            def weighted_obj(g_vec):
-                d_val = calculate_delay(g_vec, q, s, min_c=min_c, max_c=max_c)
-                st_val = calculate_stops(g_vec, q, s)
-                return alpha * (d_val / 60.0) + (1.0 - alpha) * (st_val / 2500.0)
-
-            pbest_val = np.array([weighted_obj(p) for p in pos])
-            gbest_pos = pbest_pos[np.argmin(pbest_val)].copy()
-            gbest_val = np.min(pbest_val)
-
-            for _ in range(n_iters):
-                r1, r2 = np.random.rand(n_particles, 4), np.random.rand(n_particles, 4)
-                vel = 0.72 * vel + 1.49 * r1 * (pbest_pos - pos) + 1.49 * r2 * (gbest_pos - pos)
-                pos = np.clip(pos + vel, min_g, max_g)
-                for i in range(n_particles):
-                    val = weighted_obj(pos[i])
-                    if val < pbest_val[i]:
-                        pbest_val[i] = val
-                        pbest_pos[i] = pos[i].copy()
-                        if val < gbest_val:
-                            gbest_val = val
-                            gbest_pos = pos[i].copy()
-
-            pareto_points.append({
-                "Delay Weight (alpha)": round(alpha, 2),
-                "Average Delay (s/veh)": round(calculate_delay(gbest_pos, q, s, min_c=min_c, max_c=max_c), 2),
-                "Total Stops (veh/hr)": round(calculate_stops(gbest_pos, q, s), 1),
-                "Green Split (NB, SB, WB, EB)": str(np.round(gbest_pos, 1).tolist()),
-            })
-
-        pareto_df = pd.DataFrame(pareto_points)
+    if run_mo_btn:
+        p_pos, p_objs, mo_rt = run_mopso(
+            q, s, n_particles=60, n_iters=200,
+            min_g=float(min_g), max_g=float(max_g),
+            min_c=float(min_c), max_c=float(max_c),
+            w=w, c1=c1, c2=c2, seed=42,
+        )
+        pareto_df = pd.DataFrame({
+            "Average Delay (s/veh)": np.round(p_objs[:, 0], 2),
+            "Worst Approach Delay (s/veh)": np.round(p_objs[:, 1], 2),
+            "Green Split [NB, SB, WB, EB]": [str(np.round(g, 1).tolist()) for g in p_pos],
+            "Cycle Length (s)": [round(np.sum(g) + 20.0, 1) for g in p_pos],
+        })
         fig_pareto = px.scatter(
             pareto_df,
             x="Average Delay (s/veh)",
-            y="Total Stops (veh/hr)",
-            color="Delay Weight (alpha)",
-            hover_data=["Green Split (NB, SB, WB, EB)"],
+            y="Worst Approach Delay (s/veh)",
+            hover_data=["Green Split [NB, SB, WB, EB]", "Cycle Length (s)"],
+            title=f"MOPSO Pareto Front ({len(pareto_df)} Non-Dominated Solutions in {mo_rt:.2f}s)",
         )
-        fig_pareto.update_traces(marker=dict(size=11))
+        fig_pareto.update_traces(marker=dict(size=11, color="#10b981"))
         st.plotly_chart(fig_pareto, use_container_width=True)
         st.dataframe(pareto_df, use_container_width=True)
 
-# --- TAB 4: DATASET VIEW ---
+    if run_mo30_btn:
+        best_avgs, best_worsts, pareto_counts, mo_times = [], [], [], []
+        for seed in range(30):
+            p_pos, p_objs, mo_rt = run_mopso(
+                q, s, n_particles=60, n_iters=200,
+                min_g=float(min_g), max_g=float(max_g),
+                min_c=float(min_c), max_c=float(max_c),
+                w=w, c1=c1, c2=c2, seed=seed,
+            )
+            best_avgs.append(np.min(p_objs[:, 0]))
+            best_worsts.append(np.min(p_objs[:, 1]))
+            pareto_counts.append(len(p_pos))
+            mo_times.append(mo_rt)
+
+        c1_mo, c2_mo, c3_mo, c4_mo = st.columns(4)
+        c1_mo.metric("Best Avg Delay (30 Runs)", f"{np.mean(best_avgs):.2f} ± {np.std(best_avgs):.2f}s")
+        c2_mo.metric("Best Worst-Lane (30 Runs)", f"{np.mean(best_worsts):.2f} ± {np.std(best_worsts):.2f}s")
+        c3_mo.metric("Avg Pareto Solutions", f"{np.mean(pareto_counts):.1f}")
+        c4_mo.metric("Mean Runtime / Run", f"{np.mean(mo_times):.3f}s")
+
 with tab4:
-    st.subheader("Dhahran Intersection Field Data")
+    st.subheader(f"Dhahran Field Data — Junction {intersection_id}")
     st.dataframe(df[df["intersection"] == intersection_id], use_container_width=True)
