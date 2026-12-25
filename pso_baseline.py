@@ -14,35 +14,31 @@ def load_traffic_data(csv_path="dhahran_traffic_signal_data.csv"):
 def get_intersection_data(df, intersection_id):
     sub = df[df["intersection"] == intersection_id].copy()
     order = ["NB", "SB", "WB", "EB"]
-    sub["approach"] = pd.Categorical(
-        sub["approach"], categories=order, ordered=True
-    )
+    sub["approach"] = pd.Categorical(sub["approach"], categories=order, ordered=True)
     sub = sub.sort_values("approach")
 
-    # Total arrival flow rate q (veh/s) = (through + left + right) / 3600
-    q = (
-        sub["through_veh_h"] + sub["left_veh_h"] + sub["right_veh_h"]
-    ).values / 3600.0
+    # Rule 1: Add left + through + right for each approach, blanks as 0
+    q = (sub["through_veh_h"] + sub["left_veh_h"] + sub["right_veh_h"]).values / 3600.0
 
-    # Leader Spec: 2 lanes for Junction 1, 3 lanes for Junction 2 (1,800 veh/h per lane)
+    # Rule 4: 2 lanes for J1 (3,600 veh/h), 3 lanes for J2 (5,400 veh/h)
     lanes = 2 if intersection_id == 1 else 3
-    s = np.full(4, (lanes * 1800.0) / 3600.0)  # 1.0 veh/s for J1, 1.5 veh/s for J2
+    s = np.full(4, (lanes * 1800.0) / 3600.0)
 
-    # Current field timings
+    # Rule 6: Original existing timing as baseline (unadjusted)
     current_g = sub["green_s"].values
     current_L = (sub["yellow_s"] + sub["all_red_s"]).sum()
     return q, s, current_g, current_L
 
 # ==========================================
-# 2. DELAY FITNESS FUNCTION (RETURNS AVG & WORST APPROACH)
+# 2. HCM d1 + d2 DELAY FITNESS FUNCTION
 # ==========================================
 def evaluate_intersection(g, q, s, L=20.0, min_c=60.0, max_c=180.0):
     """
-    Returns (penalized_avg_delay, penalized_worst_approach_delay, raw_avg_delay, raw_worst_delay).
-    L = 20.0s (5s lost time per phase * 4 phases)
+    HCM d1 + d2 delay calculation.
+    Rule 5: Cycle = sum of greens + 20s, must be 60 to 180s.
+    Returns (pen_avg, pen_worst, raw_avg, raw_worst).
     """
     C = np.sum(g) + L
-
     penalty = 0.0
     if C < min_c:
         penalty += 1000.0 * (min_c - C) ** 2
@@ -68,7 +64,6 @@ def evaluate_intersection(g, q, s, L=20.0, min_c=60.0, max_c=180.0):
             (x_eff - 1.0)
             + np.sqrt((x_eff - 1.0) ** 2 + (4.0 * x_eff) / (capacity_i * 3600.0 * 0.25))
         )
-
         d_i = d1 + d2
         approach_delays.append(d_i)
         total_delay_veh_s += d_i * q[i]
@@ -82,25 +77,14 @@ def calculate_delay(g, q, s, L=20.0, min_c=60.0, max_c=180.0):
     return pen_avg
 
 # ==========================================
-# 3. SINGLE-OBJECTIVE PSO (40 PARTICLES x 100 ITERS = 4,000 EVALS)
+# 3. SINGLE-OBJECTIVE PSO (40 particles x 100 iters = 4,000 evals)
 # ==========================================
 def run_pso(
-    q,
-    s,
-    n_particles=40,
-    n_iters=100,
-    min_g=8.0,
-    max_g=45.0,
-    min_c=60.0,
-    max_c=180.0,
-    w=0.72,
-    c1=1.49,
-    c2=1.49,
-    seed=42,
+    q, s, n_particles=40, n_iters=100, min_g=8.0, max_g=45.0,
+    min_c=60.0, max_c=180.0, w=0.7, c1=1.5, c2=1.5, seed=42
 ):
     start_time = time.time()
     dim = 4
-
     np.random.seed(seed)
     pos = np.random.uniform(min_g, max_g, size=(n_particles, dim))
     vel = np.random.uniform(-5.0, 5.0, size=(n_particles, dim))
@@ -111,15 +95,13 @@ def run_pso(
     gbest_idx = np.argmin(pbest_val)
     gbest_pos = pbest_pos[gbest_idx].copy()
     gbest_val = pbest_val[gbest_idx]
-
     history = []
 
     for _ in range(n_iters):
         r1 = np.random.rand(n_particles, dim)
         r2 = np.random.rand(n_particles, dim)
-
         vel = w * vel + c1 * r1 * (pbest_pos - pos) + c2 * r2 * (gbest_pos - pos)
-        pos = np.clip(pos + vel, min_g, max_g)
+        pos = np.clip(pos + vel, min_g, max_g)  # Rule 11: bring back within limits
 
         for i in range(n_particles):
             val = calculate_delay(pos[i], q, s, min_c=min_c, max_c=max_c)
@@ -129,15 +111,15 @@ def run_pso(
                 if val < gbest_val:
                     gbest_val = val
                     gbest_pos = pos[i].copy()
-
         history.append(gbest_val)
 
-    elapsed = time.time() - start_time
-    return gbest_pos, gbest_val, history, elapsed
+    # Convergence generation: first iteration within 0.1% of final best
+    threshold = gbest_val * 1.001
+    conv_gen = next((idx + 1 for idx, v in enumerate(history) if v <= threshold), n_iters)
+    return gbest_pos, gbest_val, history, conv_gen, time.time() - start_time
 
 # ==========================================
-# 4. MULTI-OBJECTIVE PSO / MOPSO (12,000 EVALS)
-#    Obj 1: Average Delay | Obj 2: Worst Approach Delay
+# 4. MULTI-OBJECTIVE PSO (40 particles x 300 iters = 12,000 evals, <= 40 Pareto plans)
 # ==========================================
 def dominates(obj_a, obj_b):
     return (obj_a[0] <= obj_b[0] and obj_a[1] <= obj_b[1]) and (
@@ -154,24 +136,29 @@ def get_pareto_front(positions, objectives):
                 break
     return positions[is_pareto], objectives[is_pareto]
 
+def compute_hypervolume_2d(pareto_objs, ref_point=(150.0, 200.0)):
+    """Computes exact 2D dominated hypervolume relative to reference point."""
+    valid = pareto_objs[
+        (pareto_objs[:, 0] < ref_point[0]) & (pareto_objs[:, 1] < ref_point[1])
+    ]
+    if len(valid) == 0:
+        return 0.0
+    sorted_pts = valid[np.argsort(valid[:, 0])]
+    hv = 0.0
+    prev_y = ref_point[1]
+    for x, y in sorted_pts:
+        if y < prev_y:
+            hv += (ref_point[0] - x) * (prev_y - y)
+            prev_y = y
+    return float(hv)
+
 def run_mopso(
-    q,
-    s,
-    n_particles=60,
-    n_iters=200,  # 60 * 200 = 12,000 evaluations per run
-    min_g=8.0,
-    max_g=45.0,
-    min_c=60.0,
-    max_c=180.0,
-    w=0.72,
-    c1=1.49,
-    c2=1.49,
-    seed=42,
+    q, s, n_particles=40, n_iters=300, min_g=8.0, max_g=45.0,
+    min_c=60.0, max_c=180.0, w=0.7, c1=1.5, c2=1.5, max_archive=40, seed=42
 ):
     start_time = time.time()
     np.random.seed(seed)
     dim = 4
-
     pos = np.random.uniform(min_g, max_g, size=(n_particles, dim))
     vel = np.random.uniform(-5.0, 5.0, size=(n_particles, dim))
 
@@ -182,14 +169,11 @@ def run_mopso(
     objs = np.array([eval_both(p) for p in pos])
     pbest_pos = pos.copy()
     pbest_objs = objs.copy()
-
     archive_pos, archive_objs = get_pareto_front(pos, objs)
 
     for _ in range(n_iters):
-        # Pick random leaders from current non-dominated Pareto archive
         leader_indices = np.random.randint(0, len(archive_pos), size=n_particles)
         leaders = archive_pos[leader_indices]
-
         r1 = np.random.rand(n_particles, dim)
         r2 = np.random.rand(n_particles, dim)
 
@@ -197,7 +181,6 @@ def run_mopso(
         pos = np.clip(pos + vel, min_g, max_g)
         objs = np.array([eval_both(p) for p in pos])
 
-        # Update pbest
         for i in range(n_particles):
             if dominates(objs[i], pbest_objs[i]):
                 pbest_pos[i] = pos[i].copy()
@@ -206,48 +189,93 @@ def run_mopso(
                 pbest_pos[i] = pos[i].copy()
                 pbest_objs[i] = objs[i].copy()
 
-        # Update Pareto archive
         comb_pos = np.vstack([archive_pos, pos])
         comb_objs = np.vstack([archive_objs, objs])
         archive_pos, archive_objs = get_pareto_front(comb_pos, comb_objs)
 
-        # Keep archive capped at 100 diverse solutions
-        if len(archive_pos) > 100:
-            idx = np.random.choice(len(archive_pos), 100, replace=False)
-            archive_pos = archive_pos[idx]
-            archive_objs = archive_objs[idx]
+        # Rule 8: Keep up to 40 Pareto plans
+        if len(archive_pos) > max_archive:
+            idx = np.linspace(0, len(archive_pos) - 1, max_archive, dtype=int)
+            archive_pos = archive_pos[np.argsort(archive_objs[:, 0])][idx]
+            archive_objs = archive_objs[np.argsort(archive_objs[:, 0])][idx]
 
-    # Sort Pareto front by Average Delay ascending
     sort_idx = np.argsort(archive_objs[:, 0])
-    elapsed = time.time() - start_time
-    return archive_pos[sort_idx], archive_objs[sort_idx], elapsed
+    sorted_pos = archive_pos[sort_idx]
+    sorted_objs = archive_objs[sort_idx]
+    hv = compute_hypervolume_2d(sorted_objs)
+    return sorted_pos, sorted_objs, hv, time.time() - start_time
 
 # ==========================================
-# 5. RUN 30-RUN BENCHMARK WHEN EXECUTED DIRECTLY
+# 5. RUN 30 RUNS & SAVE CSV FILES (RULE 9, 12, 13)
 # ==========================================
-if __name__ == "__main__":
+def run_all_and_save(output_dir="results"):
+    os.makedirs(output_dir, exist_ok=True)
     df = load_traffic_data()
+
     for inter_id in [1, 2]:
         q, s, curr_g, curr_L = get_intersection_data(df, inter_id)
-        _, _, curr_avg, curr_worst = evaluate_intersection(curr_g, q, s, L=curr_L, min_c=40.0, max_c=300.0)
+        _, _, base_avg, base_worst = evaluate_intersection(curr_g, q, s, L=curr_L, min_c=40.0, max_c=300.0)
 
-        # 30 Runs Single-Objective (4,000 evals/run)
-        so_delays, so_times, so_greens = [], [], []
-        for r in range(30):
-            bg, bd, _, rt = run_pso(q, s, n_particles=40, n_iters=100, seed=r)
-            so_delays.append(bd)
-            so_times.append(rt)
-            so_greens.append(bg)
+        # 30 Runs Single-Objective (40 x 100)
+        so_rows, conv_rows = [], []
+        for run_idx in range(30):
+            bg, bd, hist, c_gen, rt = run_pso(q, s, n_particles=40, n_iters=100, seed=run_idx)
+            _, _, raw_avg, raw_worst = evaluate_intersection(bg, q, s)
+            red_pct = ((base_avg - raw_avg) / base_avg) * 100.0
+            so_rows.append({
+                "run": run_idx + 1,
+                "seed": run_idx,
+                "avg_delay_s": round(raw_avg, 4),
+                "worst_approach_delay_s": round(raw_worst, 4),
+                "reduction_pct": round(red_pct, 2),
+                "convergence_gen": c_gen,
+                "runtime_s": round(rt, 4),
+                "g_NB": round(bg[0], 2),
+                "g_SB": round(bg[1], 2),
+                "g_WB": round(bg[2], 2),
+                "g_EB": round(bg[3], 2),
+                "cycle_s": round(np.sum(bg) + 20.0, 2),
+            })
+            conv_rows.append(hist)
 
-        best_idx = int(np.argmin(so_delays))
-        print(f"\n================ JUNCTION {inter_id} (30 RUNS) ================")
-        print(f"Existing Timing: {curr_g} | Avg Delay: {curr_avg:.2f}s | Worst Approach: {curr_worst:.2f}s")
-        print(f"Single-Obj PSO (40x100 = 4,000 evals):")
-        print(f"  Best Delay : {np.min(so_delays):.2f} s/veh | Mean: {np.mean(so_delays):.2f} | Std: {np.std(so_delays):.4f}")
-        print(f"  Best Green : {np.round(so_greens[best_idx], 2)} | Avg Runtime: {np.mean(so_times):.4f}s")
+        so_df = pd.DataFrame(so_rows)
+        best_overall = so_df["avg_delay_s"].min()
+        so_df["accuracy_gap_pct"] = ((so_df["avg_delay_s"] - best_overall) / best_overall * 100.0).round(4)
+        so_df.to_csv(f"{output_dir}/pso_j{inter_id}_30runs.csv", index=False)
 
-        # Multi-Objective PSO (60x200 = 12,000 evals)
-        p_pos, p_objs, mo_rt = run_mopso(q, s, n_particles=60, n_iters=200, seed=42)
-        print(f"Multi-Obj PSO (60x200 = 12,000 evals) -> {len(p_pos)} Pareto solutions in {mo_rt:.4f}s:")
-        print(f"  Min Avg Delay endpoint   : Avg={p_objs[0,0]:.2f}s, Worst={p_objs[0,1]:.2f}s, Green={np.round(p_pos[0], 1)}")
-        print(f"  Min Worst Delay endpoint : Avg={p_objs[-1,0]:.2f}s, Worst={p_objs[-1,1]:.2f}s, Green={np.round(p_pos[-1], 1)}")
+        conv_df = pd.DataFrame(conv_rows, columns=[f"gen_{i+1}" for i in range(100)])
+        conv_df.to_csv(f"{output_dir}/pso_j{inter_id}_convergence.csv", index=False)
+
+        # 30 Runs Multi-Objective (40 x 300, max 40 Pareto plans)
+        mo_rows = []
+        best_pareto_df = None
+        best_hv = -1.0
+        for run_idx in range(30):
+            p_pos, p_objs, hv, mo_rt = run_mopso(q, s, n_particles=40, n_iters=300, max_archive=40, seed=run_idx)
+            mo_rows.append({
+                "run": run_idx + 1,
+                "seed": run_idx,
+                "min_avg_delay_s": round(float(np.min(p_objs[:, 0])), 4),
+                "min_worst_delay_s": round(float(np.min(p_objs[:, 1])), 4),
+                "pareto_count": len(p_pos),
+                "hypervolume": round(hv, 2),
+                "runtime_s": round(mo_rt, 4),
+            })
+            if hv > best_hv:
+                best_hv = hv
+                best_pareto_df = pd.DataFrame({
+                    "avg_delay_s": np.round(p_objs[:, 0], 4),
+                    "worst_approach_delay_s": np.round(p_objs[:, 1], 4),
+                    "g_NB": np.round(p_pos[:, 0], 2),
+                    "g_SB": np.round(p_pos[:, 1], 2),
+                    "g_WB": np.round(p_pos[:, 2], 2),
+                    "g_EB": np.round(p_pos[:, 3], 2),
+                    "cycle_s": np.round(np.sum(p_pos, axis=1) + 20.0, 2),
+                })
+
+        pd.DataFrame(mo_rows).to_csv(f"{output_dir}/mopso_j{inter_id}_30runs.csv", index=False)
+        best_pareto_df.to_csv(f"{output_dir}/mopso_j{inter_id}_pareto.csv", index=False)
+
+if __name__ == "__main__":
+    run_all_and_save()
+    print("All 30-run, convergence, and Pareto CSV files saved to ./results/!")
