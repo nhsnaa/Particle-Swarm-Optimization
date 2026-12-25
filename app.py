@@ -1,5 +1,4 @@
 import os
-import time
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -7,6 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from pso_baseline import (
+    REFERENCE_OPTIMA,
     evaluate_intersection,
     get_intersection_data,
     load_traffic_data,
@@ -22,22 +22,21 @@ st.markdown(
     "**Green: 8–45s**, **Cycle: 60–180s**, **Lost time: 20s**."
 )
 
-# Rule 14: Load CSV automatically, no upload needed
 df = load_traffic_data("dhahran_traffic_signal_data.csv")
 
-# Generate saved CSVs automatically once if results/ folder doesn't exist yet
 required_files = [
     f"results/{prefix}_j{j}_{kind}.csv"
     for j in [1, 2]
-    for prefix, kinds in [("pso", ["30runs", "convergence"]), ("mopso", ["30runs", "pareto"])]
+    for prefix, kinds in [
+        ("pso", ["30runs", "convergence"]),
+        ("mopso", ["30runs", "pareto_all30", "convergence"]),
+    ]
     for kind in kinds
 ]
 if not all(os.path.exists(f) for f in required_files):
     with st.spinner("Generating all 30-run saved CSV results (~60s one-time setup, please don't refresh)..."):
         run_all_and_save("results")
 
-
-# Sidebar controls
 st.sidebar.header("1. Junction & Constraints")
 inter_id = st.sidebar.selectbox("Select Junction", options=[1, 2], index=0)
 min_g = st.sidebar.slider("Min Green (s)", 5, 20, 8)
@@ -53,16 +52,17 @@ q, s, curr_g, curr_L = get_intersection_data(df, inter_id)
 _, _, base_avg, base_worst = evaluate_intersection(curr_g, q, s, L=curr_L, min_c=40.0, max_c=300.0)
 base_cycle = np.sum(curr_g) + curr_L
 
-# Load Saved CSV Results (Rule 15: Show saved results first)
 so_df = pd.read_csv(f"results/pso_j{inter_id}_30runs.csv")
 conv_df = pd.read_csv(f"results/pso_j{inter_id}_convergence.csv")
 mo_df = pd.read_csv(f"results/mopso_j{inter_id}_30runs.csv")
-pareto_df = pd.read_csv(f"results/mopso_j{inter_id}_pareto.csv")
+pareto_all_df = pd.read_csv(f"results/mopso_j{inter_id}_pareto_all30.csv")
+mo_conv_df = pd.read_csv(f"results/mopso_j{inter_id}_convergence.csv")
 
 best_row = so_df.loc[so_df["avg_delay_s"].idxmin()]
 saved_best_g = np.array([best_row["g_NB"], best_row["g_SB"], best_row["g_WB"], best_row["g_EB"]])
+best_hv_run = int(mo_df.loc[mo_df["hypervolume"].idxmax(), "run"])
+pareto_best_df = pareto_all_df[pareto_all_df["run"] == best_hv_run]
 
-# Simulation Helper
 def build_sim_fig(t_sec, green_times, q_rates, s_rates, title_text):
     phase_starts, curr_t = [], 0.0
     for g_dur in green_times:
@@ -119,54 +119,60 @@ tab_saved, tab_live, tab_sim = st.tabs([
     "🚦 Intersection Simulation",
 ])
 
-# --- TAB 1: SAVED RESULTS FIRST (RULE 12, 13, 15) ---
 with tab_saved:
     st.subheader(f"Saved Single-Objective PSO Summary — Junction {inter_id} (30 Runs, 40×100)")
     c1_m, c2_m, c3_m, c4_m, c5_m = st.columns(5)
-    c1_m.metric("Baseline Delay", f"{base_avg:.2f} s/veh", f"Cycle: {base_cycle:.0f}s", delta_color="off")
+    c1_m.metric("Existing Baseline Delay", f"{base_avg:.2f} s/veh", f"Worst: {base_worst:.2f}s", delta_color="off")
     c2_m.metric("Best / Mean Delay", f"{so_df['avg_delay_s'].min():.2f} / {so_df['avg_delay_s'].mean():.2f}s", f"-{so_df['reduction_pct'].mean():.1f}%")
-    c3_m.metric("Worst / Std Dev", f"{so_df['avg_delay_s'].max():.2f}s / ±{so_df['avg_delay_s'].std():.3f}")
-    c4_m.metric("Accuracy Gap / Conv Gen", f"{so_df['accuracy_gap_pct'].mean():.3f}% / Gen {so_df['convergence_gen'].mean():.0f}")
+    c3_m.metric("Worst / Std Dev", f"{so_df['avg_delay_s'].max():.2f}s / ±{so_df['avg_delay_s'].std():.4f}")
+    c4_m.metric(f"Acc Gap (vs {REFERENCE_OPTIMA[inter_id]})", f"{so_df['accuracy_gap_pct'].mean():.4f}%", f"Conv Gen (1.01): {so_df['convergence_gen'].mean():.1f}", delta_color="off")
     c5_m.metric("Mean Runtime", f"{so_df['runtime_s'].mean():.4f} s")
 
     col_a, col_b = st.columns(2)
     with col_a:
         mean_curve = conv_df.mean(axis=0).values
-        fig_c = px.line(x=np.arange(1, 101), y=mean_curve, labels={"x": "Iteration", "y": "Mean Best Delay (s/veh)"}, title="Mean Convergence Curve (30 Runs)")
+        fig_c = px.line(x=np.arange(1, 101), y=mean_curve, labels={"x": "Iteration", "y": "Mean Best Delay (s/veh)"}, title="Single-Obj Mean Convergence Curve (30 Runs)")
         st.plotly_chart(fig_c, width="stretch", key="saved_conv")
     with col_b:
         fig_p = px.scatter(
-            pareto_df, x="avg_delay_s", y="worst_approach_delay_s",
+            pareto_best_df, x="avg_delay_s", y="worst_approach_delay_s",
             hover_data=["g_NB", "g_SB", "g_WB", "g_EB", "cycle_s"],
-            title=f"Saved Multi-Objective Pareto Front (40×300, HV = {mo_df['hypervolume'].max():.1f})",
+            title=f"Best Run Pareto Front (Run #{best_hv_run}, Normalized HV = {mo_df['hypervolume'].max():.4f})",
         )
         fig_p.update_traces(marker=dict(size=10, color="#10b981"))
         st.plotly_chart(fig_p, width="stretch", key="saved_pareto")
 
-    st.subheader("Multi-Objective 30-Run Summary (40×300 = 12,000 Evals)")
+    st.subheader("Multi-Objective 30-Run Summary (40×300 = 12,000 Evals, Normalized HV vs (1, 1))")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Best Avg Delay (Mean±Std)", f"{mo_df['min_avg_delay_s'].mean():.2f} ± {mo_df['min_avg_delay_s'].std():.2f}s")
     m2.metric("Best Worst-Lane (Mean±Std)", f"{mo_df['min_worst_delay_s'].mean():.2f} ± {mo_df['min_worst_delay_s'].std():.2f}s")
-    m3.metric("Hypervolume (Mean±Std)", f"{mo_df['hypervolume'].mean():.1f} ± {mo_df['hypervolume'].std():.1f}")
+    m3.metric("Normalized HV (Mean±Std)", f"{mo_df['hypervolume'].mean():.4f} ± {mo_df['hypervolume'].std():.4f}")
     m4.metric("Mean Runtime / Run", f"{mo_df['runtime_s'].mean():.3f} s")
 
-    with st.expander("View Saved CSV Tables (30 Runs & Pareto Plans)"):
-        st.write("**Single-Objective 30 Runs (`pso_30runs.csv`)**")
-        st.dataframe(so_df, width="stretch")
-        st.write("**Multi-Objective Pareto Plans (`mopso_pareto.csv`)**")
-        st.dataframe(pareto_df, width="stretch")
+    st.plotly_chart(
+        px.line(x=np.arange(1, 301), y=mo_conv_df.mean(axis=0).values, labels={"x": "Iteration", "y": "Mean Normalized Hypervolume"}, title="Multi-Objective Hypervolume Convergence (30 Runs)"),
+        width="stretch",
+        key="saved_mo_conv",
+    )
 
-# --- TAB 2: LIVE RUN BUTTON (RULE 15) ---
+    with st.expander("View All Saved CSV Tables (30 Runs, Pareto Plans & Convergence)"):
+        st.write("**Single-Objective 30 Runs**")
+        st.dataframe(so_df, width="stretch")
+        st.write("**Multi-Objective 30 Runs Summary**")
+        st.dataframe(mo_df, width="stretch")
+        st.write("**All 30 Runs Pareto Plans (`mopso_pareto_all30.csv`)**")
+        st.dataframe(pareto_all_df, width="stretch")
+
 with tab_live:
     st.subheader("Run Live PSO & MOPSO with Custom Sidebar Parameters")
     if st.button("🚀 Run Live Single-Objective (40×100) & Multi-Objective (40×300)"):
         bg, bd, hist, c_gen, rt = run_pso(q, s, 40, 100, float(min_g), float(max_g), float(min_c), float(max_c), w, c1, c2, seed=42)
-        p_pos, p_objs, hv, mo_rt = run_mopso(q, s, 40, 300, float(min_g), float(max_g), float(min_c), float(max_c), w, c1, c2, max_archive=40, seed=42)
+        p_pos, p_objs, hv, hv_hist, mo_rt = run_mopso(q, s, base_avg, base_worst, 40, 300, float(min_g), float(max_g), float(min_c), float(max_c), w, c1, c2, max_archive=40, seed=42)
 
         l1, l2, l3, l4 = st.columns(4)
         l1.metric("Live Single-Obj Delay", f"{bd:.2f} s/veh", f"Conv Gen: {c_gen}")
         l2.metric("Live Green [NB, SB, WB, EB]", str(np.round(bg, 1).tolist()))
-        l3.metric("Live Pareto Plans", f"{len(p_pos)} plans", f"HV: {hv:.1f}")
+        l3.metric("Live Pareto Plans", f"{len(p_pos)} plans", f"Norm HV: {hv:.4f}")
         l4.metric("Live Runtime (SO / MO)", f"{rt:.3f}s / {mo_rt:.2f}s")
 
         live_pareto = pd.DataFrame({
@@ -176,9 +182,8 @@ with tab_live:
         })
         st.plotly_chart(px.scatter(live_pareto, x="Average Delay (s/veh)", y="Worst Approach Delay (s/veh)", title="Live MOPSO Pareto Front"), width="stretch", key="live_pareto_plot")
 
-# --- TAB 3: SIMULATION ---
 with tab_sim:
     sim_t = st.slider("Cycle Time (s)", 0, int(max(base_cycle, best_row["cycle_s"])), 15)
     sc1, sc2 = st.columns(2)
-    sc1.plotly_chart(build_sim_fig(sim_t, curr_g, q, s, f"Existing ({base_avg:.1f}s delay)"), width="stretch", key="sim_base")
-    sc2.plotly_chart(build_sim_fig(sim_t, saved_best_g, q, s, f"PSO Optimized ({best_row['avg_delay_s']:.1f}s delay)"), width="stretch", key="sim_opt")
+    sc1.plotly_chart(build_sim_fig(sim_t, curr_g, q, s, f"Existing ({base_avg:.2f}s delay)"), width="stretch", key="sim_base")
+    sc2.plotly_chart(build_sim_fig(sim_t, saved_best_g, q, s, f"PSO Optimized ({best_row['avg_delay_s']:.2f}s delay)"), width="stretch", key="sim_opt")
