@@ -26,9 +26,16 @@ st.markdown(
 df = load_traffic_data("dhahran_traffic_signal_data.csv")
 
 # Generate saved CSVs automatically once if results/ folder doesn't exist yet
-if not os.path.exists("results/pso_j1_30runs.csv"):
-    with st.spinner("Generating initial 30-run saved CSV results (one-time setup)..."):
+required_files = [
+    f"results/{prefix}_j{j}_{kind}.csv"
+    for j in [1, 2]
+    for prefix, kinds in [("pso", ["30runs", "convergence"]), ("mopso", ["30runs", "pareto"])]
+    for kind in kinds
+]
+if not all(os.path.exists(f) for f in required_files):
+    with st.spinner("Generating all 30-run saved CSV results (~60s one-time setup, please don't refresh)..."):
         run_all_and_save("results")
+
 
 # Sidebar controls
 st.sidebar.header("1. Junction & Constraints")
