@@ -1,0 +1,9 @@
+intersection,approach,through_veh_h,left_veh_h,right_veh_h,green_s,all_red_s,yellow_s
+1,NB,,,192,15,2,3
+1,SB,59,818,240,60,2,3
+1,WB,336,640,0,75,2,3
+1,EB,320,,112,50,2,3
+2,NB,65,82,,15,2,3
+2,SB,64,73,52,25,2,3
+2,WB,1320,52,,45,2,3
+2,EB,1555,530,,55,2,3
