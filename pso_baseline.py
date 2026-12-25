@@ -86,8 +86,8 @@ def calculate_delay(g, q, s, L=20.0, min_c=60.0, max_c=180.0):
 def run_pso(
     q,
     s,
-    n_particles=50,
-    n_iters=200,
+    n_particles=40,
+    n_iters=100,
     min_g=8.0,
     max_g=45.0,
     min_c=60.0,
@@ -97,6 +97,7 @@ def run_pso(
     c2=1.49,
     seed=42,
 ):
+
     start_time = time.time()
     dim = 4  # 4 green phases: NB, SB, WB, EB
 
